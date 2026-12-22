@@ -1,6 +1,6 @@
 numpy
 faster-whisper
-yt-dlp
+yt-dlp[default]
 chat-downloader
 pytchat
 streamlink

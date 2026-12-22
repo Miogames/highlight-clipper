@@ -1,6 +1,6 @@
 <img src="assets/highlight-clipper.png" alt="Highlight Clipper logo" width="128">
 
-# Highlight Clipper Publisher v2
+# Highlight Clipper 3.2.1
 
 Built by [Miogames](https://github.com/Miogames).
 
@@ -184,3 +184,73 @@ use `--ai ollama` to keep everything on your PC.
   then it uploads by itself. The queue panel shows how many are waiting for the AI.
 - It still never uploads such a clip with a plain "Stream highlight" title unless you pass
   `--allow-fallback-upload`.
+
+## New interface (v3)
+
+The window was redesigned: a sidebar with eight pages instead of one long scroll, a status bar with
+a **progress bar** and a colour-coded log at the bottom (it opens by itself when a job starts), and
+five accent colours (Settings > Look).
+
+- **Home:** clips on this PC, uploaded today, waiting uploads, last coach report, a **system check**
+  (FFmpeg, speech engine, keys, YouTube sign-in, disk space; it warns if both key files hold the same
+  key) and quick actions.
+- **Clip / Style / Titles & AI / Upload:** the same settings as before, grouped. Layouts are now
+  four picture cards. Facecam options appear only for the facecam layout.
+- **Library:** every clip you have made with its title and status (not uploaded / waiting /
+  uploaded). Click one to edit the title, description and tags, then **Upload selected**. Turn on
+  *Review clips before they upload* (Upload page) to make clips first and review them here.
+- **Presets:** save the current style/title/upload setup under a name (top right) and load it later.
+- **Remembers everything:** your settings come back next time (`gui_settings.json`). *Reset all
+  settings* is in Settings.
+- **Test AI connection** and **Test GPU speech** buttons, a sound when a job finishes, Ctrl+Enter to start.
+- The engine also keeps `upload_history.json` so the app can show "uploaded today" and mark clips.
+
+## Gemini model controls
+
+Use your own Gemini API key from AI Studio, then press **Save key** in Titles & AI.
+**Refresh model list** loads models available to your key. **Auto** selects a model automatically;
+a preferred model can fall back when unavailable or busy. Use **Test AI connection** to check it.
+API access, pricing, quotas, and promotional credits depend on your Google account and project;
+check the current terms in AI Studio before enabling paid usage.
+
+## Video links: clip without downloading the video (v3.2)
+
+Choose **Video link** on the Clip page and paste a link to a *finished* video (a YouTube stream that
+has ended, a Twitch VOD, a Kick VOD). The full video is **never downloaded**:
+
+1. The app reads only the **audio** stream (a small fraction of the video) to find the best moments.
+2. For each moment it fetches **only those few seconds** of video, at the quality you choose, into a
+   small temporary file, makes the clip, and **deletes the temporary file right away**.
+
+Download savings depend on the source format and server seeking support. Sources without a
+separate audio stream may require more data during analysis.
+
+- **Source quality** (720p to 4K): higher means a bigger download for each clip. 1080p is plenty.
+- **Save space: delete each clip after it uploads** (Upload page > Clean-up) removes clips from this PC
+  as soon as they are on YouTube. Clips still waiting in the queue are kept.
+- Live streams still use **Live stream** mode, which already keeps only a short rolling buffer.
+
+**One-time setup** (needed for YouTube links; Twitch and Kick work without Deno):
+
+    py -3.12 -m pip install -U "yt-dlp[default]"
+    winget install DenoLand.Deno
+
+The Home page "System check" shows whether this is ready. If a link stops working, update yt-dlp
+first (the first command): YouTube changes often and yt-dlp follows.
+
+Command line: `highlight_clipper.py --url LINK --max-height 1080 ...`
+
+## Update to 3.2.1
+
+Download the latest release source ZIP and extract it into a new folder. Run **Install dependencies.bat**,
+then **Start Highlight Clipper.bat**. Python 3.12 and FFmpeg/FFprobe are required; this release is
+source code, not a bundled executable.
+
+To keep an existing setup, close the old app and copy your local settings, presets, facecam box,
+and any account files you need into the new folder. Keep these files private. Do not overwrite them
+with another user's files. See [CHANGELOG.md](CHANGELOG.md) for the changes.
+
+## Development checks
+
+Run `py -3.12 -m unittest discover -s tests -v` from the project folder.
+The integration test uses FFmpeg and FFprobe to create and check a short clip locally.

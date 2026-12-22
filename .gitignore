@@ -19,6 +19,9 @@ upload_queue.json
 upload_queue.lock
 upload_queue.tmp
 facecam_box.txt
+gui_settings.json
+gui_presets.json
+upload_history.json
 channel_coach_report.md
 title_lessons.json
 *.mp4

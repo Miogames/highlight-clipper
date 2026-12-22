@@ -80,9 +80,121 @@ def ask_choice(question, options, default=1):
 
 # ---------- highlight detection ----------
 
+# ---------- video links: listen to the audio only, fetch just the seconds of each clip ----------
+
+class LinkSource(str):
+    """A web link to a finished video (YouTube, Twitch, Kick). Nothing big is downloaded up front."""
+
+
+class LinkError(Exception):
+    """A problem with a video link; the message says what to do."""
+
+
+_JS_HINT = ("YouTube needs a recent yt-dlp and a small JavaScript tool called Deno. Run these once:\n"
+            "    py -3.12 -m pip install -U \"yt-dlp[default]\"\n"
+            "    winget install DenoLand.Deno\n"
+            "then close and reopen the app.")
+
+
+def _link_problem(stderr):
+    t = (stderr or "").lower()
+    if "no module named" in t and "yt_dlp" in t:
+        return "yt-dlp is not installed. Run: py -3.12 -m pip install -U \"yt-dlp[default]\""
+    if "javascript" in t or "challenge" in t or "signature solving" in t:
+        return _JS_HINT
+    if "sign in" in t or "confirm you" in t or "not a bot" in t:
+        return ("YouTube asked for a sign-in check. Update yt-dlp (py -3.12 -m pip install -U "
+                "\"yt-dlp[default]\") and try again in a few minutes.")
+    if "private video" in t or "members-only" in t or "members only" in t:
+        return "That video is private or members-only, so it cannot be read."
+    if "http error 404" in t or "video unavailable" in t or "not available" in t:
+        return "That video is not available (removed, private, or blocked in your country)."
+    tail = (stderr or "").strip().splitlines()[-1:] or ["yt-dlp could not read that link."]
+    return tail[0][:240]
+
+
+def _ytdlp(extra, timeout=180):
+    cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist", "--no-warnings"]
+    if not shutil.which("deno") and shutil.which("node"):
+        cmd += ["--js-runtimes", "node"]  # only Deno is on by default; Node works when asked
+    try:
+        res = subprocess.run(cmd + extra, capture_output=True, text=True, timeout=timeout,
+                             creationflags=_flags())
+    except subprocess.TimeoutExpired:
+        raise LinkError("yt-dlp took too long to answer. Check your internet and try again.")
+    if res.returncode != 0:
+        raise LinkError(_link_problem(res.stderr))
+    return res
+
+
+def link_info(url):
+    """Title, length and live state of a video link."""
+    res = _ytdlp(["-J", url])
+    try:
+        info = json.loads(res.stdout)
+    except ValueError:
+        raise LinkError("yt-dlp did not return details for that link.")
+    return {"title": info.get("title") or "video", "duration": float(info.get("duration") or 0),
+            "live": bool(info.get("is_live")), "id": info.get("id", "")}
+
+
+def link_urls(url, height, audio_only=False):
+    """Direct stream addresses: just the small audio stream, or video + audio at the chosen quality."""
+    choices = ("wa/ba/b",) if audio_only else (f"bv*[height<={height}]+ba/b[height<={height}]", "bv*+ba/b")
+    last = ""
+    for fmt_choice in choices:
+        try:
+            urls = _ytdlp(["-g", "-f", fmt_choice, url]).stdout.split()
+        except LinkError as err:
+            last = str(err)
+            continue
+        if not urls:
+            last = "yt-dlp found no stream for that link."
+            continue
+        if audio_only:
+            return urls[:1]
+        if len(urls) >= 2 and not has_video(urls[0]) and has_video(urls[1]):
+            urls[0], urls[1] = urls[1], urls[0]
+        return urls[:2]
+    raise LinkError(last or "yt-dlp could not find a stream for that link.")
+
+
+def _http_in(u):
+    return ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"] if u.startswith("http") else []
+
+
+def fetch_section(urls, start, duration, dest):
+    """Download ONLY these seconds of the video (full quality) into one small temporary file."""
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for u in urls:
+        cmd += _http_in(u) + ["-ss", f"{max(0.0, start):.3f}", "-t", f"{duration:.3f}", "-i", u]
+    if len(urls) >= 2:
+        cmd += ["-map", "0:v:0", "-map", "1:a:0?"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dest)]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=900, creationflags=_flags())
+    except subprocess.CalledProcessError as err:
+        raise LinkError((err.stderr or "ffmpeg could not read that part of the video").strip()[-200:])
+    except subprocess.TimeoutExpired:
+        raise LinkError("fetching this part took too long")
+    if not Path(dest).is_file() or Path(dest).stat().st_size < 1000:
+        raise LinkError("nothing was received for this part of the video")
+
+
+def _audio_input(video):
+    """What ffmpeg reads for the audio analysis: the file, or (for a link) only the audio stream."""
+    if isinstance(video, LinkSource):
+        url = link_urls(str(video), 0, audio_only=True)[0]
+        return _http_in(url) + ["-i", url]
+    return ["-i", video]
+
+
 def audio_loudness(video):
     """Return the loudness (RMS) of every second of the video's audio."""
-    cmd = ["ffmpeg", "-v", "error", "-i", video, "-vn", "-ac", "1",
+    cmd = ["ffmpeg", "-v", "error"] + _audio_input(video) + ["-vn", "-ac", "1",
            "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     bytes_per_sec = SAMPLE_RATE * 2  # 16-bit samples
@@ -101,7 +213,7 @@ def audio_features(video):
     """Per second: loudness, brightness of the sound (spectral centre) and the share of energy
     in the human-voice band. Shouting is louder AND brighter AND voice-heavy; music and game
     explosions are usually not."""
-    cmd = ["ffmpeg", "-v", "error", "-i", video, "-vn", "-ac", "1",
+    cmd = ["ffmpeg", "-v", "error"] + _audio_input(video) + ["-vn", "-ac", "1",
            "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     n = SAMPLE_RATE * 2
@@ -119,6 +231,8 @@ def audio_features(video):
         tot = float(spec.sum()) + 1e-9
         cent.append(float((freqs * spec).sum() / tot))
         voice.append(float(spec[vmask].sum() / tot))
+        if isinstance(video, LinkSource) and len(rms) % 1200 == 0:  # a long video: show it is working
+            print(f"      listened to {fmt(len(rms))} of audio so far...", flush=True)
     proc.wait()
     return np.array(rms), np.array(cent), np.array(voice)
 
@@ -906,6 +1020,7 @@ def kick_chat(channel, meter, chatroom=None, url=None):
     except ImportError:
         raise RuntimeError("Kick chat needs: py -3.12 -m pip install websocket-client")
     while True:
+        ws = None
         try:
             if chatroom:
                 room, channel_id = int(chatroom), None
@@ -918,8 +1033,13 @@ def kick_chat(channel, meter, chatroom=None, url=None):
                 endpoint, timeout=60, origin="https://kick.com",
                 header=["User-Agent: Mozilla/5.0"])
             if token:
-                ws.send(json.dumps({"id": 1, "connect": {"token": token, "name": "highlight-clipper"}}))
-                connected = json.loads(ws.recv())
+                # Centrifugo's optional name identifies a client SDK; Kick rejects
+                # arbitrary app names with a 3501 (bad request) close frame.
+                ws.send(json.dumps({"id": 1, "connect": {"token": token}}))
+                raw = ws.recv()
+                if not raw:
+                    raise ConnectionError("Kick closed the chat connection during login")
+                connected = json.loads(raw)
                 if connected.get("error"):
                     raise RuntimeError(f"Kick chat connect refused: {connected['error']}")
             ws.send(json.dumps({"id": 2, "subscribe": {"channel": f"chatrooms.{room}.v2"}}))
@@ -940,7 +1060,11 @@ def kick_chat(channel, meter, chatroom=None, url=None):
                 meter.error = None
         except Exception as err:
             meter.error = f"kick chat: {err}"
-            time.sleep(5)
+        finally:
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    ws.close()
+        time.sleep(5)
 
 
 def chat_reader(url, meter, kick_room=None):
@@ -1221,6 +1345,7 @@ def run_live(args, meter=None):
 
     print(f"Recording and watching chat. Learning normal chat speed for {CALIBRATE}s first.")
     print("Press Ctrl+C to stop.\n")
+    stop_file = os.environ.get("HC_STOP_FILE")  # the desktop window creates this to stop us
     state, pending, queued, warned, peak_seen = None, [], 0, False, 0
     stop_requested = False
     disk_low = False
@@ -1416,18 +1541,34 @@ def list_models(base, key):
 _BUSY = (429, 500, 502, 503, 504)
 
 
+_pref_block = {}  # preferred model -> time until which it is skipped (busy or unavailable)
+
+
 def ai_chat(args, prompt, frames):
     base, default = AI_PRESETS[args.ai]
     base = getattr(args, "ai_url", None) or base
-    fixed = getattr(args, "ai_model", None)
+    preferred = getattr(args, "ai_model", None)
     key = read_secret("GEMINI_API_KEY", "ai_key.txt") if args.ai == "gemini" else "ollama"
-    model = fixed or _model_cache.get(args.ai) or default
+    gemini = args.ai == "gemini"
+    skip_pref = bool(preferred) and gemini and time.time() < _pref_block.get(preferred, 0)
+    cached = _model_cache.get(args.ai)
+    if skip_pref and cached == preferred:
+        cached = None
+    model = (None if skip_pref else preferred) or cached or default
     try:
         reply = _chat_with_retry(base, key, model, prompt, frames)
     except AIError as err:
         # model retired (400/404) or overloaded (503 etc.): try other Gemini models
-        if err.code not in (400, 404) + _BUSY or fixed or args.ai != "gemini":
+        if err.code not in (400, 404) + _BUSY or not gemini:
             raise
+        if preferred and model == preferred:
+            if err.code in (400, 404):
+                print(f"      (the model '{preferred}' is not available for your key; "
+                      "using an automatic model instead)")
+                _pref_block[preferred] = time.time() + 86400
+            else:
+                print(f"      ('{preferred}' is busy right now; using a faster model for a while)")
+                _pref_block[preferred] = time.time() + 600
         reply = None
         try:
             others = [m for m in rank_gemini_models(list_models(base, key)) if m != model][:4]
@@ -1454,6 +1595,34 @@ def ai_chat(args, prompt, frames):
             raise err
     _model_cache[args.ai] = model
     return reply
+
+
+def run_list_models(args):
+    """--list-models: the Gemini models this key can use (the app fills its drop-down from this)."""
+    if getattr(args, "ai", None) != "gemini":
+        print("The model list is only for Gemini.")
+        return
+    key = read_secret("GEMINI_API_KEY", "ai_key.txt")
+    if not key:
+        print(f"No Gemini key yet. Save it in the app (Titles & AI) or in ai_key.txt inside {APP_DIR}.")
+        return
+    base = getattr(args, "ai_url", None) or AI_PRESETS["gemini"][0]
+    try:
+        ids = list_models(base, key)
+    except urllib.error.HTTPError as err:
+        if err.code in (400, 401, 403):
+            print("Google rejected this key. Check that it is a Gemini API key from aistudio.google.com.")
+        else:
+            print(f"Could not load the model list (HTTP {err.code}).")
+        return
+    except Exception as err:
+        print(f"Could not load the model list: {str(err)[:120]}")
+        return
+    skip = ("embedding", "image", "tts", "live", "audio", "aqa", "robotics", "veo", "imagen")
+    names = sorted({m.split("/")[-1] for m in ids if m.split("/")[-1].startswith("gemini")
+                    and not any(x in m.lower() for x in skip)}, reverse=True)
+    print(f"Found {len(names)} Gemini models for your key.")
+    print("MODELS_JSON=" + json.dumps(names))
 
 
 def parse_json_block(text):
@@ -2054,6 +2223,29 @@ def check_ai(args):
               "(optional).")
 
 
+def run_check_ai(args):
+    """--check-ai: say plainly whether the chosen AI answers."""
+    if getattr(args, "ai", None) in (None, "none"):
+        print("The AI is switched off. Choose Gemini or Ollama first.")
+        return
+    try:
+        check_ai(args)
+    except SystemExit as err:
+        print(str(err))
+        return
+    print(f"Asking {args.ai} a tiny question...")
+    t0 = time.time()
+    try:
+        ai_chat(args, 'Reply with only this JSON: {"ok": true}', [])
+        model = _model_cache.get(args.ai) or AI_PRESETS[args.ai][1]
+        print(f"The AI answered in {time.time() - t0:.1f}s. It works (model: {model}).")
+        wanted = getattr(args, "ai_model", None)
+        if wanted and wanted != model:
+            print(f"Your chosen model '{wanted}' was busy or unavailable, so '{model}' was used instead.")
+    except Exception as err:
+        print(f"The AI did not answer: {str(err)[:200]}")
+
+
 _yt = {}
 _uploaded = []  # clips that uploaded successfully, oldest first
 
@@ -2219,6 +2411,7 @@ def log_for_upload(args, path, metadata, publish_at):
 # ---------- upload queue: clips wait here when YouTube says "limit reached" ----------
 
 QUEUE_FILE = APP_DIR / "upload_queue.json"
+UPLOAD_HISTORY = APP_DIR / "upload_history.json"
 _queue_mem_lock = threading.RLock()   # threads of this program
 _process_lock = threading.Lock()      # only one retry pass at a time
 _upload_block_until = 0.0             # after a limit error, new clips go straight to the queue
@@ -2336,7 +2529,29 @@ def _resolve_pending_ai(entry, force):
             "pending_ai": False}
 
 
+def _record_upload(job, vid):
+    """Remember every finished upload (the app shows 'uploaded today' and marks clips as done)."""
+    try:
+        with _queue_guard():
+            try:
+                data = json.loads(UPLOAD_HISTORY.read_text(encoding="utf-8"))
+                data = data if isinstance(data, list) else []
+            except (OSError, ValueError):
+                data = []
+            data.append({"path": job["path"], "video_id": vid, "title": job.get("title", ""),
+                         "time": time.time()})
+            UPLOAD_HISTORY.write_text(json.dumps(data[-500:], ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _upload_job(job):
+    vid = _upload_job_raw(job)
+    _record_upload(job, vid)
+    return vid
+
+
+def _upload_job_raw(job):
     import youtube_upload
     tid = threading.get_ident()
     if tid not in _yt:  # one YouTube connection per thread
@@ -2626,7 +2841,7 @@ def main():
                    help="let an AI watch each clip and write its title, description and tags")
     p.add_argument("--allow-fallback-upload", action="store_true",
                    help="with --ai: upload using fallback metadata if the AI stays unavailable")
-    p.add_argument("--ai-model", help="override the AI model name")
+    p.add_argument("--ai-model", help="preferred AI model name (Gemini: falls back to a faster model if it is busy)")
     p.add_argument("--ai-url", help="override the AI service address")
     p.add_argument("--split", type=int, default=58,
                    help="facecam layout: percent of the screen height used by the gameplay (default 58)")
@@ -2642,6 +2857,12 @@ def main():
                    help="up to 3 hashtags for the description, comma separated (blank = automatic)")
     p.add_argument("--shorts-in-title", action="store_true",
                    help="also add #Shorts to the title (this hides description hashtags above the title)")
+    p.add_argument("--url", help="link to a FINISHED video (YouTube, Twitch, Kick). The whole video is "
+                                 "never downloaded: only its audio is read, then just the seconds of each clip")
+    p.add_argument("--list-models", action="store_true",
+                   help="list the Gemini models your key can use, then exit")
+    p.add_argument("--check-ai", action="store_true",
+                   help="test whether the chosen AI answers, then exit")
     p.add_argument("--coach", action="store_true",
                    help="read your channel's analytics and write advice (what/when to upload), then exit")
     p.add_argument("--niche", default="",
@@ -2704,6 +2925,12 @@ def main():
     if args.check_gpu:
         check_gpu_speech()
         return
+    if args.list_models:
+        run_list_models(args)
+        return
+    if args.check_ai:
+        run_check_ai(args)
+        return
     if args.coach:
         run_coach(args)
         return
@@ -2732,18 +2959,29 @@ def main():
     if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
         sys.exit("Clipping needs ffmpeg and ffprobe. Install FFmpeg with 'winget install Gyan.FFmpeg', then reopen the app.")
     ask = not args.no_ask
-    if not args.video and not args.live:
+    if not args.video and not args.live and not args.url:
         if not ask:
-            sys.exit("Give a video file, or --live with a YouTube link.")
+            sys.exit("Give a video file, --url with a video link, or --live with a stream link.")
         mode = ask_choice("What do you want to do?", [
-            "Cut highlights from a downloaded video",
-            "Watch a live YouTube stream and clip it automatically"])
-        if mode == 2:
-            args.live = input("Paste the YouTube live link: ").strip().strip('"')
+            "Cut highlights from a video file on this PC",
+            "Cut highlights from a video link (nothing big is downloaded)",
+            "Watch a live stream and clip it automatically"])
+        if mode == 3:
+            args.live = input("Paste the live stream link: ").strip().strip('"')
+        elif mode == 2:
+            args.url = input("Paste the video link: ").strip().strip('"')
         else:
             args.video = input("Video file name or path: ").strip().strip('"')
+    if args.url:
+        args.url = args.url.strip().strip('"')
+        if not args.url.lower().startswith(("http://", "https://")):
+            sys.exit("A video link must start with http:// or https://")
+        if args.video or args.live:
+            sys.exit("Choose one: a video file, --url, or --live.")
     if args.live:
         args.top, args.auto_length = 10, True  # not used in live mode
+    elif args.url:
+        pass
     elif not Path(args.video).is_file():
         sys.exit(f"Video not found: {args.video}")
 
@@ -2793,7 +3031,7 @@ def main():
             args.ai = ["gemini", "ollama"][which - 1]
     if args.ai == "none":
         args.ai = None
-    if not args.chat and ask and not args.live:
+    if not args.chat and ask and not args.live and not args.url:
         auto = Path(args.video).with_suffix("").with_suffix(".live_chat.json")
         if auto.is_file() and ask_yes_no(f"Found chat file '{auto.name}'. Use it?"):
             args.chat = str(auto)
@@ -2840,17 +3078,39 @@ def main():
         run_live(args)
         return
 
+    # ----- a video link: read its details first (nothing big is downloaded) -----
+    video_src = args.video
+    if args.url:
+        try:
+            info = link_info(args.url)
+        except LinkError as err:
+            sys.exit(f"Video link: {err}")
+        if info["live"]:
+            sys.exit("That link is a live stream that is still running. Use 'Live stream' mode for it, "
+                     "or use this link again after the stream has ended.")
+        length_text = fmt(int(info["duration"])) if info["duration"] else "length unknown"
+        print(f"\nVideo link: {info['title']}  ({length_text})")
+        print("  Nothing big is downloaded: the app listens to the audio to find the moments, then "
+              "fetches only the seconds of each clip.")
+        video_src = LinkSource(args.url)
+
     # ----- find the highlights -----
     print("\nAnalysing audio (long streams take a few minutes)...")
     if args.smart_pick:
-        rms, cent, voice = audio_features(args.video)
+        try:
+            rms, cent, voice = audio_features(video_src)
+        except LinkError as err:
+            sys.exit(f"Video link: {err}")
         length = len(rms)
         if length == 0:
             sys.exit("Could not read any audio from that video.")
         print("  Smart picking: looking for loud + excited voice, not just loud sound.")
         audio_score = excitement_score(rms, cent, voice)
     else:
-        loud = audio_loudness(args.video)
+        try:
+            loud = audio_loudness(video_src)
+        except LinkError as err:
+            sys.exit(f"Video link: {err}")
         length = len(loud)
         if length == 0:
             sys.exit("Could not read any audio from that video.")
@@ -2875,16 +3135,40 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\nFound {len(clips)} highlights. Making clips...")
+    link_state, biggest_tmp = {"urls": None, "t": 0.0}, 0
+
+    def link_media_urls(force=False):
+        if force or not link_state["urls"] or time.time() - link_state["t"] > 3 * 3600:
+            link_state["urls"], link_state["t"] = link_urls(args.url, args.max_height), time.time()
+        return link_state["urls"]
+
     for i, (t, s, start, end) in enumerate(clips, 1):
         out_path = out_dir / f"clip_{i:02d}_at_{fmt(t)}.mp4"
         print(f"  {i:2d}. {fmt(t)}  score {s:.2f}  {end - start}s long  ->  {out_path.name}")
         with tempfile.TemporaryDirectory() as tmp:
+            src, s0, e0 = args.video, start, end
+            if args.url:  # fetch only this part of the video into a small temporary file
+                part, got, problem = Path(tmp) / "source_part.mp4", False, ""
+                for attempt in (1, 2):
+                    try:
+                        fetch_section(link_media_urls(force=attempt == 2), start, end - start + 1, part)
+                        got = True
+                        break
+                    except LinkError as err:
+                        problem = str(err)
+                        print(f"      (could not fetch this part of the video"
+                              f"{' - trying again' if attempt == 1 else ''}: {problem[:140]})")
+                if not got:
+                    print("      Skipping this clip.")
+                    continue
+                biggest_tmp = max(biggest_tmp, part.stat().st_size)
+                src, s0, e0 = str(part), 0, end - start
             ass_dir = None
             transcript = ""
             words = []
             if args.captions or args.auto_metadata or getattr(args, "ai", None):
                 try:
-                    words = transcribe_words(args.video, start, end, tmp, args.model, args.language)
+                    words = transcribe_words(src, s0, e0, tmp, args.model, args.language)
                     transcript = " ".join(w[2] for w in words)
                 except Exception as err:
                     if args.captions:
@@ -2897,7 +3181,7 @@ def main():
                     ass_dir = tmp
                 else:
                     print("      (no speech found in this clip, skipping captions)")
-            cut_clip(args.video, start, end, out_path, args.precise, args.gpu,
+            cut_clip(src, s0, e0, out_path, args.precise, args.gpu,
                      args.vertical, ass_dir)
             meta = ai_metadata(args, out_path, transcript)
             upload_if_wanted(args, out_path, meta, transcript)
@@ -2909,6 +3193,9 @@ def main():
         if load_queue():
             print("Upload queue: " + queue_summary() + ". They upload by themselves on the next run, "
                   "or press 'Upload waiting clips now'.")
+    if args.url and biggest_tmp:
+        print(f"\nSpace used: the biggest temporary file was {biggest_tmp / 1e6:.0f} MB, deleted right "
+              "after each clip. The full video was never downloaded.")
     print(f"\nDone! Clips are in the '{out_dir}' folder.")
 
 
